@@ -109,7 +109,11 @@ export default function OrderApp() {
   const paypalRef = useRef<HTMLDivElement>(null);
   const categoryRefs = useRef<Record<string, HTMLElement | null>>({});
 
-  const PAYPAL_CLIENT_ID = "sb";
+  // Wird beim Build eingebaut (NEXT_PUBLIC_). Kein Fallback auf die PayPal-Demo-ID:
+  // ohne Wert ist PayPal bewusst nicht verfügbar.
+  const PAYPAL_CLIENT_ID = process.env.NEXT_PUBLIC_PAYPAL_CLIENT_ID ?? "";
+  const [payError, setPayError] = useState<string | null>(null);
+  const latest = useRef<{ validate: () => boolean; buildOrder: (id: string) => Order } | null>(null);
 
   useEffect(() => {
     const cfg = getLunchConfig();
@@ -264,13 +268,13 @@ export default function OrderApp() {
 
   // PayPal loader
   useEffect(() => {
-    if (step !== "checkout" || paypalLoaded) return;
+    if (step !== "checkout" || paypalLoaded || !PAYPAL_CLIENT_ID) return;
     const s = document.createElement("script");
     s.src = `https://www.paypal.com/sdk/js?client-id=${PAYPAL_CLIENT_ID}&currency=EUR&locale=${iDe ? "de_DE" : "en_GB"}`;
     s.onload = () => setPaypalLoaded(true);
     document.body.appendChild(s);
     return () => { try { document.body.removeChild(s); } catch { /**/ } };
-  }, [step, paypalLoaded, iDe]);
+  }, [step, paypalLoaded, iDe, PAYPAL_CLIENT_ID]);
 
   useEffect(() => {
     if (!paypalLoaded || !paypalRef.current) return;
@@ -279,20 +283,39 @@ export default function OrderApp() {
     paypalRef.current.innerHTML = "";
     w.paypal.Buttons({
       style: { layout: "vertical", color: "gold", shape: "pill", label: "pay" },
+      // Pflichtfelder prüfen, bevor PayPal sich öffnet
+      onClick: (_: unknown, a: { resolve: () => Promise<void>; reject: () => Promise<void> }) => {
+        setPayError(null);
+        return latest.current?.validate() ? a.resolve() : a.reject();
+      },
       createOrder: (_: unknown, a: { order: { create: (o: unknown) => Promise<string> } }) =>
         a.order.create({ purchase_units: [{ amount: { value: total.toFixed(2), currency_code: "EUR" }, description: `Rajmahal ${orderType}` }] }),
       onApprove: async (_: unknown, a: { order: { capture: () => Promise<{ id: string }> } }) => {
         const cap = await a.order.capture();
-        const order = buildOrder(cap.id);
-        const res = await fetch("/api/orders", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(order) });
-        const json = await res.json().catch(() => ({}));
-        if (json.id) order.id = json.id;
+        // Aktuellen Formularstand verwenden (nicht den beim Aufbau des Buttons)
+        const order = latest.current!.buildOrder(cap.id);
+        let ok = false;
+        try {
+          const res = await fetch("/api/orders", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(order) });
+          const json = await res.json().catch(() => ({}));
+          if (res.ok && json.id) { order.id = json.id; ok = true; }
+        } catch { /* Netzwerkfehler */ }
+        if (!ok) {
+          // Zahlung ist bei PayPal erfolgt, die Bestellung aber nicht bestätigt: nicht als bestätigt anzeigen
+          setPayError(iDe
+            ? `Die Zahlung wurde ausgeführt, aber die Bestellung konnte nicht bestätigt werden. Bitte rufen Sie uns an (034204 360529) und nennen Sie die PayPal-Nummer ${cap.id}.`
+            : `Your payment went through, but the order could not be confirmed. Please call us (034204 360529) and quote the PayPal reference ${cap.id}.`);
+          return;
+        }
         setConfirmedOrder(order);
         setCart([]);
         setStep("confirm");
       },
+      onError: () => setPayError(iDe
+        ? "PayPal ist gerade nicht erreichbar. Bitte versuchen Sie es erneut oder wählen Sie Barzahlung."
+        : "PayPal is unavailable right now. Please try again or choose cash."),
     }).render(paypalRef.current);
-  }, [paypalLoaded, total, orderType]);
+  }, [paypalLoaded, total, orderType, iDe]);
 
   const validate = useCallback((): boolean => {
     const e: Errors = {};
@@ -313,6 +336,9 @@ export default function OrderApp() {
       address: orderType === "delivery" ? { ...address } : undefined,
       items, note: note || undefined, subtotal, deliveryFee, total, vat7, vat19, paypalOrderId, lang };
   }
+
+  // Immer den neuesten validate/buildOrder für die PayPal-Callbacks bereithalten
+  useEffect(() => { latest.current = { validate, buildOrder }; });
 
   const scrollTo = (id: string) => {
     const el = categoryRefs.current[id];
@@ -670,14 +696,23 @@ export default function OrderApp() {
               {paymentMethod === "paypal" && (
                 <section className={`${D.surface} rounded-2xl p-4 border ${D.border}`}>
                   <h3 className={`font-semibold ${D.text} mb-3`}>{tr.payWithPaypal}</h3>
-                  {!paypalLoaded && (
+                  {!PAYPAL_CLIENT_ID && (
+                    <p className="text-sm text-amber-400 text-center py-3">
+                      {iDe ? "PayPal ist derzeit nicht verfügbar. Bitte wählen Sie Barzahlung." : "PayPal is currently unavailable. Please choose cash."}
+                    </p>
+                  )}
+                  {!!PAYPAL_CLIENT_ID && !paypalLoaded && (
                     <p className={`text-sm ${D.muted} text-center py-3 animate-pulse`}>{tr.paypalLoading}</p>
                   )}
+                  {payError && <p className="text-sm text-red-400 py-2" role="alert">{payError}</p>}
                   <div ref={paypalRef} />
                 </section>
               )}
 
               {/* Bargeld-Button */}
+              {paymentMethod === "cash" && payError && (
+                <p className="text-sm text-red-400 py-2" role="alert">{payError}</p>
+              )}
               {paymentMethod === "cash" && (
                 <button
                   type="button"
@@ -685,7 +720,9 @@ export default function OrderApp() {
                   onClick={async () => {
                     if (!validate()) return;
                     setCashSubmitting(true);
+                    setPayError(null);
                     const order = buildOrder("CASH");
+                    let ok = false;
                     try {
                       const res = await fetch("/api/orders", {
                         method: "POST",
@@ -693,8 +730,15 @@ export default function OrderApp() {
                         body: JSON.stringify(order),
                       });
                       const json = await res.json().catch(() => ({}));
-                      if (json.id) order.id = json.id;
+                      if (res.ok && json.id) { order.id = json.id; ok = true; }
                     } catch { /* offline */ }
+                    if (!ok) {
+                      setPayError(iDe
+                        ? "Die Bestellung konnte nicht gesendet werden. Bitte versuchen Sie es erneut oder rufen Sie uns an (034204 360529)."
+                        : "The order could not be sent. Please try again or call us (034204 360529).");
+                      setCashSubmitting(false);
+                      return;
+                    }
                     setConfirmedOrder(order);
                     setCart([]);
                     setStep("confirm");

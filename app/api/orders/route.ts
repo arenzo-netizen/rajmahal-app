@@ -20,6 +20,80 @@ const MAIL_TO      = process.env.MAIL_TO      ?? "";
 const MAIL_FROM    = process.env.MAIL_FROM    ?? SMTP_USER;
 const RESEND_KEY   = process.env.RESEND_API_KEY ?? "";
 
+// ─── PayPal (serverseitige Prüfung) ───────────────────────────────────────────
+// PAYPAL_CLIENT_SECRET nur serverseitig setzen (NICHT als NEXT_PUBLIC_).
+// PAYPAL_ENV=live für echte Zahlungen, sonst Sandbox. Muss zur Client-ID passen.
+const PAYPAL_CLIENT_ID     = process.env.NEXT_PUBLIC_PAYPAL_CLIENT_ID ?? "";
+const PAYPAL_CLIENT_SECRET = process.env.PAYPAL_CLIENT_SECRET ?? "";
+const PAYPAL_BASE = process.env.PAYPAL_ENV === "live"
+  ? "https://api-m.paypal.com"
+  : "https://api-m.sandbox.paypal.com";
+
+type Verify = { ok: true } | { ok: false; status: number; error: string };
+
+/** Fragt die PayPal-Order ab: muss bezahlt (COMPLETED) sein und zum Betrag passen. */
+async function verifyPaypalPayment(paypalOrderId: string, expectedTotal: number): Promise<Verify> {
+  if (!PAYPAL_CLIENT_ID || !PAYPAL_CLIENT_SECRET) {
+    console.error("PayPal-Prüfung nicht möglich: NEXT_PUBLIC_PAYPAL_CLIENT_ID / PAYPAL_CLIENT_SECRET fehlen");
+    return { ok: false, status: 503, error: "Payment verification unavailable" };
+  }
+  try {
+    const tokenRes = await fetch(`${PAYPAL_BASE}/v1/oauth2/token`, {
+      method: "POST",
+      headers: {
+        Authorization: "Basic " + Buffer.from(`${PAYPAL_CLIENT_ID}:${PAYPAL_CLIENT_SECRET}`).toString("base64"),
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: "grant_type=client_credentials",
+      cache: "no-store" as RequestCache,
+    });
+    if (!tokenRes.ok) {
+      console.error("PayPal-Token Fehler:", tokenRes.status);
+      return { ok: false, status: 502, error: "Payment verification failed" };
+    }
+    const { access_token } = (await tokenRes.json()) as { access_token: string };
+
+    const res = await fetch(`${PAYPAL_BASE}/v2/checkout/orders/${encodeURIComponent(paypalOrderId)}`, {
+      headers: { Authorization: `Bearer ${access_token}` },
+      cache: "no-store" as RequestCache,
+    });
+    if (!res.ok) return { ok: false, status: 402, error: "Payment not found" };
+
+    const pp = (await res.json()) as {
+      status?: string;
+      purchase_units?: { amount?: { value?: string; currency_code?: string };
+        payments?: { captures?: { status?: string; amount?: { value?: string; currency_code?: string } }[] } }[];
+    };
+    const unit = pp.purchase_units?.[0];
+    const capture = unit?.payments?.captures?.[0];
+    const paid = pp.status === "COMPLETED" && capture?.status === "COMPLETED";
+    const amountOk = capture?.amount?.currency_code === "EUR"
+      && capture?.amount?.value === expectedTotal.toFixed(2);
+    if (!paid || !amountOk) return { ok: false, status: 402, error: "Payment not completed or amount mismatch" };
+    return { ok: true };
+  } catch (e) {
+    console.error("PayPal-Prüfung Fehler:", e);
+    return { ok: false, status: 502, error: "Payment verification failed" };
+  }
+}
+
+/** Plausibilität: Positionen müssen zur Summe passen (Preise selbst kommen vom Client). */
+function validateOrderShape(o: Order): string | null {
+  if (o.orderType !== "pickup" && o.orderType !== "delivery") return "Invalid orderType";
+  if (!o.customer?.name?.trim() || !o.customer?.phone?.trim()) return "Customer data missing";
+  if (!Array.isArray(o.items) || o.items.length === 0 || o.items.length > 100) return "Invalid items";
+  let sum = 0;
+  for (const i of o.items) {
+    if (!Number.isInteger(i.qty) || i.qty < 1 || i.qty > 99) return "Invalid quantity";
+    if (typeof i.price !== "number" || !isFinite(i.price) || i.price < 0) return "Invalid price";
+    sum += i.price * i.qty;
+  }
+  if (typeof o.deliveryFee !== "number" || o.deliveryFee < 0) return "Invalid delivery fee";
+  if (typeof o.total !== "number" || o.total <= 0) return "Invalid total";
+  if (Math.abs(sum + o.deliveryFee - o.total) > 0.01) return "Total does not match items";
+  return null;
+}
+
 // ─── Vercel KV / Upstash REST-API ─────────────────────────────────────────────
 // Vercel KV (alt) oder Upstash Marketplace – beide Varianten werden unterstützt.
 // Lokal leer lassen → Fallback auf JSON-Datei.
@@ -289,7 +363,23 @@ export async function POST(req: NextRequest) {
     if (!order.id || !order.timestamp) {
       return NextResponse.json({ error: "Invalid order" }, { status: 400 });
     }
+    const shapeError = validateOrderShape(order);
+    if (shapeError) return NextResponse.json({ error: shapeError }, { status: 400 });
+
     const orders = await readOrders();
+
+    // Barzahlung braucht keine Prüfung; alles andere muss eine echte, bezahlte PayPal-Order sein
+    if (order.paypalOrderId !== "CASH") {
+      const ppId = String(order.paypalOrderId ?? "");
+      if (!ppId) return NextResponse.json({ error: "Missing payment" }, { status: 402 });
+      // Dieselbe PayPal-Zahlung nicht für mehrere Bestellungen verwenden
+      if (orders.some((o) => o.paypalOrderId === ppId)) {
+        return NextResponse.json({ error: "Payment already used" }, { status: 409 });
+      }
+      const v = await verifyPaypalPayment(ppId, order.total);
+      if (!v.ok) return NextResponse.json({ error: v.error }, { status: v.status });
+    }
+
     order.id = await nextOrderId(orders);
     await appendOrder(order);
     sendOrderMail(order).catch((err) => console.error("Mail-Fehler:", err));
